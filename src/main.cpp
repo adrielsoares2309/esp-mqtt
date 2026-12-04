@@ -1,5 +1,7 @@
 #include <Arduino.h>
+#include <MFRC522.h>
 #include <PubSubClient.h>
+#include <SPI.h>
 #include <WiFi.h>
 #include <cstring>
 
@@ -18,6 +20,7 @@ namespace {
 
 WiFiClient wifiClient;
 PubSubClient mqttClient(wifiClient);
+MFRC522 rfid(SS_PIN, RST_PIN);
 
 bool wifiEstavaConectado = false;
 bool mqttEstavaConectado = false;
@@ -25,6 +28,14 @@ bool mqttEstavaConectado = false;
 unsigned long ultimaTentativaWiFiMs = 0;
 unsigned long ultimaTentativaMqttMs = 0;
 unsigned long ultimoPingMqttMs = 0;
+unsigned long ultimaLeituraRfidMs = 0;
+unsigned long ultimaPresencaCartaoMs = 0;
+
+char ultimoUidPresente[RFID_UID_MAX_LEN] = "";
+char filaRfid[RFID_QUEUE_CAPACITY][RFID_UID_MAX_LEN] = {};
+size_t filaRfidInicio = 0;
+size_t filaRfidFim = 0;
+size_t filaRfidQuantidade = 0;
 
 /**
  * @brief Verifica se uma string de credencial esta vazia ou com valor de exemplo.
@@ -252,6 +263,197 @@ void gerenciarPingBroker() {
   }
 }
 
+/**
+ * @brief Inicializa o barramento SPI e o leitor RFID RC522 preservando o reset de hardware.
+ */
+void inicializarRFID() {
+  pinMode(SS_PIN, OUTPUT);
+  digitalWrite(SS_PIN, HIGH);
+  pinMode(RST_PIN, OUTPUT);
+  digitalWrite(RST_PIN, LOW);
+  delay(20);
+  digitalWrite(RST_PIN, HIGH);
+  delay(50);
+
+  SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
+
+  rfid.PCD_Init();
+  delay(50);
+
+  pinMode(RST_PIN, OUTPUT);
+  digitalWrite(RST_PIN, HIGH);
+
+  rfid.PCD_SetAntennaGain(rfid.RxGain_max);
+
+  Serial.println("[RFID] Leitor RFID inicializado.");
+}
+
+/**
+ * @brief Verifica se ha tag/cartao RFID proximo ao leitor usando PICC_WakeupA.
+ */
+bool detectarTag() {
+  byte bufferATQA[2];
+  byte bufferSize = sizeof(bufferATQA);
+
+  rfid.PCD_WriteRegister(MFRC522::TxModeReg, 0x00);
+  rfid.PCD_WriteRegister(MFRC522::RxModeReg, 0x00);
+  rfid.PCD_WriteRegister(MFRC522::ModWidthReg, 0x26);
+
+  MFRC522::StatusCode status = rfid.PICC_WakeupA(bufferATQA, &bufferSize);
+
+  return (status == MFRC522::STATUS_OK ||
+          status == MFRC522::STATUS_COLLISION);
+}
+
+/**
+ * @brief Converte os bytes do UID lido para hexadecimal maiusculo (2 digitos por byte separados por espaco).
+ */
+bool obterUIDHex(char* destino, size_t tamanhoDestino) {
+  if (destino == nullptr || tamanhoDestino == 0 || rfid.uid.size == 0) {
+    return false;
+  }
+
+  size_t offset = 0;
+  destino[0] = '\0';
+
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    const int escrito = snprintf(
+        destino + offset,
+        tamanhoDestino - offset,
+        "%s%02X",
+        (i > 0) ? " " : "",
+        rfid.uid.uidByte[i]);
+
+    if (escrito <= 0 || static_cast<size_t>(escrito) >= (tamanhoDestino - offset)) {
+      destino[0] = '\0';
+      return false;
+    }
+    offset += static_cast<size_t>(escrito);
+  }
+
+  return true;
+}
+
+/**
+ * @brief Armazena um UID pendente na fila circular em memoria enquanto o broker estiver offline.
+ */
+void enfileirarUID(const char* uidHex) {
+  if (uidHex == nullptr || uidHex[0] == '\0') {
+    return;
+  }
+
+  if (filaRfidQuantidade >= RFID_QUEUE_CAPACITY) {
+    Serial.println("[RFID] Fila pendente cheia; descartando leitura mais antiga.");
+    filaRfidInicio = (filaRfidInicio + 1U) % RFID_QUEUE_CAPACITY;
+    filaRfidQuantidade--;
+  }
+
+  std::strncpy(filaRfid[filaRfidFim], uidHex, RFID_UID_MAX_LEN - 1U);
+  filaRfid[filaRfidFim][RFID_UID_MAX_LEN - 1U] = '\0';
+  filaRfidFim = (filaRfidFim + 1U) % RFID_QUEUE_CAPACITY;
+  filaRfidQuantidade++;
+
+  Serial.print("[RFID] UID enfileirado para envio posterior (pendentes: ");
+  Serial.print(filaRfidQuantidade);
+  Serial.print("): ");
+  Serial.println(uidHex);
+}
+
+/**
+ * @brief Publica exclusivamente o UID hexadecimal no topico RFID usando a instancia MQTT existente.
+ * @return true quando o PubSubClient aceita e despacha a publicacao (QoS 0).
+ */
+bool publicarUIDMqtt(const char* uidHex) {
+  if (uidHex == nullptr || uidHex[0] == '\0' || !mqttClient.connected()) {
+    return false;
+  }
+
+  const bool enviado = mqttClient.publish(MQTT_TOPIC_RFID, uidHex);
+  if (enviado) {
+    Serial.print("[RFID] UID publicado em ");
+    Serial.print(MQTT_TOPIC_RFID);
+    Serial.print(": ");
+    Serial.println(uidHex);
+  } else {
+    Serial.print("[RFID] Falha ao publicar UID. Estado MQTT: ");
+    Serial.print(mqttClient.state());
+    Serial.print(" - ");
+    Serial.println(descreverEstadoMQTT(mqttClient.state()));
+  }
+
+  return enviado;
+}
+
+/**
+ * @brief Publica leituras RFID pendentes armazenadas durante indisponibilidade do broker.
+ */
+void processarFilaRFID() {
+  if (filaRfidQuantidade == 0 || !mqttClient.connected()) {
+    return;
+  }
+
+  if (publicarUIDMqtt(filaRfid[filaRfidInicio])) {
+    filaRfidInicio = (filaRfidInicio + 1U) % RFID_QUEUE_CAPACITY;
+    filaRfidQuantidade--;
+  }
+}
+
+/**
+ * @brief Executa leitura RFID nao bloqueante, evita duplicidade continua e envia/enfileira o UID.
+ */
+void gerenciarRFID(bool mqttConectado) {
+  const unsigned long agora = millis();
+
+  if (ultimoUidPresente[0] != '\0' &&
+      (agora - ultimaPresencaCartaoMs >= RFID_CARD_ABSENCE_MS)) {
+    ultimoUidPresente[0] = '\0';
+  }
+
+  if (agora - ultimaLeituraRfidMs < RFID_POLL_INTERVAL_MS) {
+    return;
+  }
+  ultimaLeituraRfidMs = agora;
+
+  if (!detectarTag()) {
+    return;
+  }
+
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  char uidHex[RFID_UID_MAX_LEN];
+  const bool uidValido = obterUIDHex(uidHex, sizeof(uidHex));
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  if (!uidValido) {
+    Serial.println("[RFID] Erro: nao foi possivel formatar o UID em hexadecimal.");
+    return;
+  }
+
+  ultimaPresencaCartaoMs = agora;
+
+  if (std::strcmp(uidHex, ultimoUidPresente) == 0) {
+    return;
+  }
+
+  std::strncpy(ultimoUidPresente, uidHex, RFID_UID_MAX_LEN - 1U);
+  ultimoUidPresente[RFID_UID_MAX_LEN - 1U] = '\0';
+
+  Serial.print("[RFID] Tag detectada! UID: ");
+  Serial.println(uidHex);
+
+  if (mqttConectado && filaRfidQuantidade == 0) {
+    if (!publicarUIDMqtt(uidHex)) {
+      enfileirarUID(uidHex);
+    }
+  } else {
+    enfileirarUID(uidHex);
+  }
+}
+
 } // namespace
 
 void setup() {
@@ -268,8 +470,10 @@ void setup() {
   Serial.println(MQTT_BROKER_PORT);
   Serial.print("[CFG] Client ID: ");
   Serial.println(MQTT_CLIENT_ID);
-  Serial.print("[CFG] Topico: ");
+  Serial.print("[CFG] Topico telemetria: ");
   Serial.println(MQTT_TOPIC);
+  Serial.print("[CFG] Topico RFID: ");
+  Serial.println(MQTT_TOPIC_RFID);
   Serial.println();
 
   if (credenciaisWiFiPendentes()) {
@@ -282,6 +486,7 @@ void setup() {
     Serial.println("[CFG] Autenticacao MQTT: habilitada.");
   }
 
+  inicializarRFID();
   configurarMQTT();
   iniciarWiFi();
 
@@ -290,13 +495,13 @@ void setup() {
 }
 
 void loop() {
-  if (!gerenciarWiFi()) {
-    return;
-  }
+  const bool wifiConectado = gerenciarWiFi();
+  const bool mqttConectado = wifiConectado ? gerenciarMQTT() : false;
 
-  if (!gerenciarMQTT()) {
-    return;
-  }
+  gerenciarRFID(mqttConectado);
 
-  gerenciarPingBroker();
+  if (mqttConectado) {
+    processarFilaRFID();
+    gerenciarPingBroker();
+  }
 }
